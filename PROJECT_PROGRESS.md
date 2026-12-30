@@ -1,6 +1,6 @@
 # Project Implementation Tracker
 
-- [ ] Phase 1: Project initialization
+- [x] Phase 1: Project initialization
 - [ ] Phase 2: Databricks workspace and Unity Catalog
 - [ ] Phase 3: PostgreSQL extraction and landing
 - [ ] Phase 4: Bronze ingestion
