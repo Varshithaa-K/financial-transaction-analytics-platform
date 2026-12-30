@@ -2,8 +2,8 @@
 
 - [x] Phase 1: Project initialization
 - [x] Phase 2: Databricks workspace and Unity Catalog
-- [ ] Phase 3: PostgreSQL extraction and landing
-- [ ] Phase 4: Bronze ingestion
+- [x] Phase 3: PostgreSQL extraction and landing
+- [x] Phase 4: Bronze ingestion
 - [ ] Phase 5: Silver transformations and data quality
 - [ ] Phase 6: Gold dimensional modeling
 - [ ] Phase 7: SCD Type 2
