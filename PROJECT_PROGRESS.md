@@ -6,7 +6,7 @@
 - [x] Phase 4: Bronze ingestion
 - [x] Phase 5: Silver transformations and data quality
 - [x] Phase 6: Gold dimensional modeling
-- [ ] Phase 7: SCD Type 2
+- [x] Phase 7: SCD Type 2
 - [ ] Phase 8: Incremental processing and Auto Loader
 - [ ] Phase 9: Source change simulation
 - [ ] Phase 10: Kafka and Debezium CDC
