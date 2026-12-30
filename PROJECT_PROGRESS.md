@@ -4,7 +4,7 @@
 - [x] Phase 2: Databricks workspace and Unity Catalog
 - [x] Phase 3: PostgreSQL extraction and landing
 - [x] Phase 4: Bronze ingestion
-- [ ] Phase 5: Silver transformations and data quality
+- [x] Phase 5: Silver transformations and data quality
 - [ ] Phase 6: Gold dimensional modeling
 - [ ] Phase 7: SCD Type 2
 - [ ] Phase 8: Incremental processing and Auto Loader
