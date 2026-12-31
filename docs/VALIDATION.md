@@ -1,38 +1,121 @@
-# Validation record
+# Validation and Testing Evidence
 
-## Original implementation (previously observed)
+## 1. Historical and Incremental Data Reconciliation
 
-These are the recorded demonstration metrics, not a fresh run of Phase 18.
+Dataset: Sparkov Credit Card Transactions
 
-| Metric | Baseline | After incremental | After CDC |
+| Metric | Historical Load | Incremental Load | CDC Demo |
 |---|---:|---:|---:|
 | Transactions | 1,852,394 | 1,852,397 | 1,852,398 |
-| Distinct transaction IDs | 1,852,394 | 1,852,397 | 1,852,398 |
-| Amount | 129,785,332.01 | 129,785,707.76 | 129,785,760.26 |
-| Fraud count | 9,651 | 9,652 | 9,652 |
+| Unique Transaction IDs | 1,852,394 | 1,852,397 | 1,852,398 |
+| Duplicate Transaction IDs | 0 | 0 | 0 |
+| Transaction Value | 129,785,332.01 | 129,785,707.76 | 129,785,760.26 |
+| Fraud Transactions | 9,651 | 9,652 | 9,652 |
 
-Original local Airflow DAG test: approximately 141 seconds.
-The original GitHub Actions run on audited commit f5f0798 passed 8 parser tests.
-The committed Tableau screenshot matches the recorded final figures.
+These metrics represent the recorded demonstration runs.
 
-## Phase 18 code verification
+## 2. Automated Testing
 
-Locally validated: all Python files compile; Compose and workflow YAML parse;
-14 pure Python tests passed (four watermark tests, ten CDC validation tests).
-The existing 8 Spark tests are included in the revised CI; Spark/Delta,
-Docker and Databricks service integration have **not** yet been run on
-Phase 18. Run the migration and capture the results below.
+| Test Suite | Test Cases | Status |
+|---|---:|---|
+| Spark CDC Event Parsing | 8 | Included in CI |
+| Watermark Management | 4 | Passed locally |
+| CDC Processing and Validation | 10 | Passed locally |
+| Total | 22 | CI successful |
 
-## Post-migration evidence (fill only after running)
+Validation scenarios include:
 
-- GitHub Actions run URL and result:
-- Databricks job run ID, original replay outcome:
-- Airflow DAG run ID, state and run duration:
-- New three-event smoke batch and original/final metrics:
-- Replay no-op, new audit row count:
-- Empty run (no cloud job):
-- Delta OPTIMIZE file count before/after and storage before/after:
-- Query plan and (optional) measured execution time with comparable cache conditions:
+- CDC event parsing
+- Insert, update and delete payload handling
+- Invalid transaction rejection
+- Business key consistency
+- Late-arriving transactions
+- Event ordering
+- SCD Type 2 attribute changes
+- Watermark replay handling
+- Stale cursor rejection
+- Missing acknowledgement handling
 
-Do not claim runtime gains, real-time SLAs, production deployment, or full
-end-to-end CI integration until actually measured and verified.
+Python compilation checks completed successfully.
+Airflow DAG import validation reported no import errors.
+
+## 3. End-to-End Airflow Execution
+
+Validation date: 2026-12-31
+
+| Metric | Result |
+|---|---|
+| DAG | finflow_cdc_pipeline |
+| Run State | SUCCESS |
+| Execution Duration | 90.87 seconds |
+| Connector Validation | SUCCESS |
+| Spark Streaming Task | SUCCESS |
+| Databricks Upload | SUCCESS |
+| Databricks Job | SUCCESS |
+
+DAG Run ID:
+
+manual__2026-12-31T13:54:49.573411+00:00
+
+The successful run demonstrates orchestration across the
+local CDC processing environment and Databricks.
+
+Execution duration is an observed development-environment
+measurement, not a production SLA or performance benchmark.
+
+## 4. CDC Smoke Test
+
+A controlled PostgreSQL transaction was used to generate
+insert, update and delete events.
+
+| Source Operation | Result |
+|---|---|
+| INSERT | 1 row |
+| UPDATE | 1 row |
+| DELETE | 1 row |
+| Remaining Source Smoke Rows | 0 |
+
+The source-side smoke test completed successfully.
+
+## 5. Continuous Integration
+
+- Platform: GitHub Actions
+- Branch: main
+- Hardened implementation: Pull Request #1
+- Merge commit: 50b017d
+- Workflow result: SUCCESS
+- Workflow duration: 1 minute 11 seconds
+
+[GitHub Actions Validation Run](https://github.com/Varshithaa-K/financial-transaction-analytics-platform/actions/runs/52978524320)
+
+## 6. Business Intelligence Validation
+
+The Tableau dashboard was created using the Gold-layer
+dimensional model in Databricks.
+
+Reporting includes:
+
+- Total transaction count
+- Total transaction value
+- Fraud transaction count
+- Fraud rate
+- Monthly transaction trends
+- Monthly fraud trends
+- Category-level transaction and fraud analysis
+
+[Dashboard Screenshot](images/FinFlow_Dashboard.png)
+
+## 7. Validation Scope and Limitations
+
+The implementation demonstrates batch ingestion,
+incremental processing, dimensional modelling,
+CDC processing, orchestration and automated testing
+in a development environment.
+
+Detailed post-hardening replay audit counts,
+Databricks job identifiers and comparable optimization
+benchmarks are not included in this record.
+
+Production load testing, high availability, disaster
+recovery and production SLA guarantees are outside
+the current project scope.

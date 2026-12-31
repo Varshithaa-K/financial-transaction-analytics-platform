@@ -1,5 +1,5 @@
 # FinFlow — Financial Transaction Analytics Platform
-
+[![CI](https://github.com/Varshithaa-K/financial-transaction-analytics-platform/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Varshithaa-K/financial-transaction-analytics-platform/actions/workflows/ci.yml)
 An end-to-end financial data engineering portfolio project
 demonstrating batch ingestion, change data capture, event
 processing, dimensional modelling, incremental loading, data
@@ -198,22 +198,10 @@ by category, and category-level fraud rates.
 
 ## Project Scope and Limitations
 
-This is a personal portfolio implementation using local
-Docker services and Databricks Free Edition.
-
-- CDC processing was validated using controlled simulated
-  database changes and bounded streaming runs.
-- Normal Airflow scheduler-driven execution encountered
-  local macOS issues; the complete DAG was validated
-  through a successful local Airflow DAG test.
-- The original replay notebook demonstrated specific test scenarios.
-  Phase 18 separates original read-only validation from a bounded,
-  single-writer reusable processor; live validation is pending.
-  Late or unsupported dimension changes are quarantined for review.
-  The watermark demonstration and CDC cutover must not overlap.
-- GitHub Actions provides continuous integration and
-  automated testing, not automated production deployment.
-
+This platform is a production-oriented portfolio implementation
+validated in a local and Databricks development environment.
+Production-scale load testing, continuous availability, disaster
+recovery, and real-time SLA guarantees are outside the current scope.
 ## Security
 
 - Credentials are maintained in local environment files.
