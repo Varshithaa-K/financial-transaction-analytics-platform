@@ -3,13 +3,13 @@ services:
   spark-stream:
     image: apache/spark:4.0.1-python3
 
-    platform: linux/arm64
 
     user: "0:0"
 
     environment:
       SPARK_LOCAL_IP: "127.0.0.1"
       PYSPARK_PYTHON: "python3"
+      FINFLOW_CDC_MAX_EVENTS: "${FINFLOW_CDC_MAX_EVENTS:-500}"
 
     entrypoint:
       - /opt/spark/bin/spark-submit

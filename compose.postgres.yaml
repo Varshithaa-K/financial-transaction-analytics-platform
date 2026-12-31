@@ -1,0 +1,36 @@
+# For a NEW source database only. Do not run over the existing database.
+name: finflow-source
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: "${PGDATABASE:-finflow}"
+      POSTGRES_USER: "${PGUSER:-finflow_user}"
+      POSTGRES_PASSWORD: "${PGPASSWORD:?Set PGPASSWORD}"
+      TZ: UTC
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+    ports:
+      - "127.0.0.1:${PGPORT:-5433}:5432"
+    volumes:
+      - source_data:/var/lib/postgresql/data
+      - ./sql/01_create_source_schema.sql:/docker-entrypoint-initdb.d/01_create_source_schema.sql:ro
+    networks:
+      source_network:
+        aliases: [postgres]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+volumes:
+  source_data:
+networks:
+  source_network:
+    name: "${PG_DOCKER_NETWORK:-finflow-source-network}"

@@ -1,46 +1,4 @@
 # Databricks notebook source
-# MAGIC %sql
-# MAGIC
-# MAGIC CREATE TABLE IF NOT EXISTS
-# MAGIC financial_lakehouse.control.pipeline_watermarks
-# MAGIC
-# MAGIC USING DELTA
-# MAGIC
-# MAGIC AS
-# MAGIC
-# MAGIC SELECT
-# MAGIC     'transactions' AS pipeline_name,
-# MAGIC
-# MAGIC     source_ingested_at AS watermark_ingested_at,
-# MAGIC
-# MAGIC     transaction_id AS watermark_transaction_id,
-# MAGIC
-# MAGIC     _snapshot_id AS last_committed_batch_id,
-# MAGIC
-# MAGIC     current_timestamp() AS updated_at
-# MAGIC
-# MAGIC FROM financial_lakehouse.gold.fact_transactions
-# MAGIC
-# MAGIC WHERE _snapshot_id = '20261230T075600Z_0f3122b0'
-# MAGIC
-# MAGIC ORDER BY
-# MAGIC     source_ingested_at DESC,
-# MAGIC     transaction_id DESC
-# MAGIC
-# MAGIC LIMIT 1;
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC
-# MAGIC SELECT
-# MAGIC     *,
-# MAGIC     unix_micros(watermark_ingested_at) AS watermark_epoch_us
-# MAGIC
-# MAGIC FROM financial_lakehouse.control.pipeline_watermarks;
-
-# COMMAND ----------
-
 import json
 
 from datetime import datetime, timezone
@@ -50,9 +8,21 @@ from functools import reduce
 from pyspark.sql import functions as F
 
 
-CATALOG = "financial_lakehouse"
+import re
+dbutils.widgets.text("catalog", "financial_lakehouse")
+CATALOG = dbutils.widgets.get("catalog")
+if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", CATALOG):
+    raise ValueError("Invalid catalog name")
+dbutils.widgets.text("snapshot_id", "")
+SNAPSHOT_ID = dbutils.widgets.get("snapshot_id")
+if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z_[0-9a-f]{8}", SNAPSHOT_ID):
+    raise ValueError("Supply the snapshot_id from the extraction manifest")
 
-BATCH_ID = "transactions_33c722f2e6a2266e"
+dbutils.widgets.text("batch_id", "")
+BATCH_ID = dbutils.widgets.get("batch_id")
+if not re.fullmatch(r"transactions_[0-9a-f]{16}", BATCH_ID):
+    raise ValueError("Supply the batch_id from the incremental manifest")
+spark.conf.set("spark.sql.session.timeZone", "UTC")
 
 SOURCE_ROOT = (
     f"/Volumes/{CATALOG}/landing/"
@@ -77,6 +47,19 @@ WATERMARK_TABLE = (
 )
 
 
+spark.sql(f"""
+CREATE TABLE IF NOT EXISTS {WATERMARK_TABLE} USING DELTA AS
+SELECT 'transactions' AS pipeline_name,
+       source_ingested_at AS watermark_ingested_at,
+       transaction_id AS watermark_transaction_id,
+       _snapshot_id AS last_committed_batch_id,
+       current_timestamp() AS updated_at
+FROM {CATALOG}.gold.fact_transactions
+WHERE _snapshot_id = '{SNAPSHOT_ID}'
+ORDER BY source_ingested_at DESC, transaction_id DESC
+LIMIT 1
+""")
+
 manifest = json.loads(
 
     dbutils.fs.head(
@@ -90,6 +73,9 @@ manifest = json.loads(
 assert manifest["batch_id"] == BATCH_ID
 
 assert manifest["status"] == "READY"
+assert manifest["pipeline_name"] == "transactions"
+if int(manifest["metrics"]["row_count"]) <= 0:
+    dbutils.notebook.exit("No new transactions")
 
 
 display(dbutils.fs.ls(BATCH_PATH))
@@ -184,6 +170,18 @@ assert matches_lower or already_committed, (
 
 
 print("Batch watermark validation passed.")
+if already_committed:
+    audit = spark.table(f"{CATALOG}.control.reconciliation_results").filter(
+        (F.col("pipeline_name") == "transactions") & (F.col("batch_id") == BATCH_ID)
+        & (F.col("status") == "SUCCESS")
+    ).collect()
+    if len(audit) != 1 or audit[0]["source_count"] != manifest["metrics"]["row_count"] or audit[0]["total_amount"] != Decimal(manifest["metrics"]["total_amount"]) or audit[0]["fraud_count"] != manifest["metrics"]["fraud_count"]:
+        raise RuntimeError("Committed batch audit does not match the manifest")
+    ack = {k: manifest[k] for k in ("pipeline_name", "batch_id", "lower_cursor", "upper_cursor", "metrics")}
+    ack.update(status="COMMITTED", committed_at=datetime.now(timezone.utc).isoformat())
+    dbutils.fs.put(f"{BATCH_PATH}/commit_ack.json", json.dumps(ack, indent=4), overwrite=True)
+    dbutils.notebook.exit("Already committed; acknowledgement regenerated.")
+
 
 # COMMAND ----------
 
@@ -819,15 +817,7 @@ display(silver_metrics)
 result = silver_metrics.first()
 
 
-assert result["total_transactions"] == 1852397
-
-assert result["unique_transactions"] == 1852397
-
-assert result["total_amount"] == Decimal(
-    "129785707.76"
-)
-
-assert result["fraud_count"] == 9652
+assert result["total_transactions"] == result["unique_transactions"]
 
 
 print("Incremental Silver reconciliation passed.")
@@ -852,7 +842,7 @@ incremental_silver = (
     .filter(F.col("_snapshot_id") == BATCH_ID)
 )
 
-assert incremental_silver.count() == 3
+assert incremental_silver.count() == manifest["metrics"]["row_count"]
 
 display(incremental_silver)
 
@@ -1055,68 +1045,71 @@ print("Surrogate key validation: PASSED")
 # COMMAND ----------
 
 # DBTITLE 1,Validate SCD Type 2 historical lookups
-expectations = json.loads(
-    dbutils.fs.head(
-        f"{BATCH_PATH}/incremental_test_expectations.json",
-        100000
-    )
-)
-
-expected_df = spark.createDataFrame(
-    [
-        (
-            item["transaction_id"],
-            item["scenario"],
-            int(item["expected_cardholder_sk"])
+dbutils.widgets.dropdown("validate_demo_expectations", "false", ["false", "true"])
+if dbutils.widgets.get("validate_demo_expectations") == "true":
+    expectations = json.loads(
+        dbutils.fs.head(
+            f"{BATCH_PATH}/incremental_test_expectations.json",
+            100000
         )
-        for item in expectations
-    ],
-    """
-    transaction_id STRING,
-    scenario STRING,
-    expected_cardholder_sk LONG
-    """
-)
-
-scd_validation = (
-    expected_df.alias("e")
-    .join(
-        fact_stage.alias("f"),
-        "transaction_id",
-        "full"
     )
-    .select(
-        "transaction_id",
-        F.col("e.scenario"),
-        F.col("f.transaction_timestamp"),
-        F.col("e.expected_cardholder_sk"),
-        F.col("f.cardholder_sk").alias("actual_cardholder_sk"),
-        F.col("f.amount")
+
+    expected_df = spark.createDataFrame(
+        [
+            (
+                item["transaction_id"],
+                item["scenario"],
+                int(item["expected_cardholder_sk"])
+            )
+            for item in expectations
+        ],
+        """
+        transaction_id STRING,
+        scenario STRING,
+        expected_cardholder_sk LONG
+        """
     )
-    .withColumn(
-        "validation_status",
-        F.when(
-            F.col("expected_cardholder_sk").isNotNull()
-            & (
-                F.col("expected_cardholder_sk")
-                == F.col("actual_cardholder_sk")
-            ),
-            "PASS"
-        ).otherwise("FAIL")
+
+    scd_validation = (
+        expected_df.alias("e")
+        .join(
+            fact_stage.alias("f"),
+            "transaction_id",
+            "full"
+        )
+        .select(
+            "transaction_id",
+            F.col("e.scenario"),
+            F.col("f.transaction_timestamp"),
+            F.col("e.expected_cardholder_sk"),
+            F.col("f.cardholder_sk").alias("actual_cardholder_sk"),
+            F.col("f.amount")
+        )
+        .withColumn(
+            "validation_status",
+            F.when(
+                F.col("expected_cardholder_sk").isNotNull()
+                & (
+                    F.col("expected_cardholder_sk")
+                    == F.col("actual_cardholder_sk")
+                ),
+                "PASS"
+            ).otherwise("FAIL")
+        )
     )
-)
 
-display(
-    scd_validation.orderBy("transaction_timestamp")
-)
+    display(
+        scd_validation.orderBy("transaction_timestamp")
+    )
 
-assert scd_validation.count() == 3
+    assert scd_validation.count() == len(expectations)
 
-assert scd_validation.filter(
-    F.col("validation_status") != "PASS"
-).count() == 0
+    assert scd_validation.filter(
+        F.col("validation_status") != "PASS"
+    ).count() == 0
 
-print("SCD Type 2 point-in-time lookup: PASSED")
+    print("SCD Type 2 point-in-time lookup: PASSED")
+
 
 # COMMAND ----------
 
@@ -1198,10 +1191,10 @@ gold_batch = spark.table(FACT_TABLE).filter(
 
 batch_metrics = get_fact_metrics(gold_batch).first()
 
-assert batch_metrics["total_transactions"] == 3
-assert batch_metrics["unique_transactions"] == 3
-assert batch_metrics["total_amount"] == Decimal("375.75")
-assert batch_metrics["fraud_count"] == 1
+assert batch_metrics["total_transactions"] == manifest["metrics"]["row_count"]
+assert batch_metrics["unique_transactions"] == manifest["metrics"]["row_count"]
+assert batch_metrics["total_amount"] == Decimal(manifest["metrics"]["total_amount"])
+assert batch_metrics["fraud_count"] == manifest["metrics"]["fraud_count"]
 
 gold_metrics = get_fact_metrics(
     spark.table(FACT_TABLE)
@@ -1209,11 +1202,9 @@ gold_metrics = get_fact_metrics(
 
 result = gold_metrics.first()
 
-assert result["total_transactions"] == 1852397
-assert result["unique_transactions"] == 1852397
-assert result["total_amount"] == Decimal("129785707.76")
-assert result["fraud_count"] == 9652
+assert result["total_transactions"] == result["unique_transactions"]
 
+assert get_fact_metrics(spark.table(SILVER_TABLE)).first() == result, "Silver/Gold reconciliation mismatch"
 display(gold_metrics)
 
 print("Incremental batch reconciliation: PASSED")
@@ -1284,15 +1275,13 @@ for layer, metrics in after_replay.items():
     overall = metrics["overall"]
     batch = metrics["batch"]
 
-    assert overall["total_transactions"] == 1852397
-    assert overall["unique_transactions"] == 1852397
-    assert overall["total_amount"] == Decimal("129785707.76")
-    assert overall["fraud_count"] == 9652
+    if layer != "bronze":
+        assert overall["total_transactions"] == overall["unique_transactions"]
 
-    assert batch["total_transactions"] == 3
-    assert batch["unique_transactions"] == 3
-    assert batch["total_amount"] == Decimal("375.75")
-    assert batch["fraud_count"] == 1
+    assert batch["total_transactions"] == manifest["metrics"]["row_count"]
+    assert batch["unique_transactions"] == manifest["metrics"]["row_count"]
+    assert batch["total_amount"] == Decimal(manifest["metrics"]["total_amount"])
+    assert batch["fraud_count"] == manifest["metrics"]["fraud_count"]
 
     print(f"{layer.upper()} IDEMPOTENCY TEST: PASSED")
 

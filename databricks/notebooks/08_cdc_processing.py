@@ -1,867 +1,393 @@
 # Databricks notebook source
-# DBTITLE 1,Configuration and input validation
-from pyspark.sql import functions as F
-from pyspark.sql.window import Window
+# DBTITLE 1,Reusable bounded CDC processor
+"""Single-writer CDC demo. Preserves raw events, rejects unsupported/stale changes,
+and commits event progress only after target verification. No fixed scenario totals."""
+import json
+import re
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+
+KEYS = {"transactions": "transaction_id", "cardholders": "card_token", "merchants": "merchant_key"}
+
+
+class RejectedEvent(ValueError):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise RejectedEvent(message)
+
+
+def text(value, mandatory=True):
+    value = value.strip() if isinstance(value, str) else None
+    if mandatory:
+        require(bool(value), "Missing required text value")
+    return value or None
+
+
+def timestamp(value, with_zone=False):
+    # Debezium PostgreSQL timestamp-without-time-zone uses epoch microseconds;
+    # timestamptz is ISO-8601. Spark session is UTC.
+    try:
+        if isinstance(value, int) and not isinstance(value, bool):
+            from datetime import timedelta
+            dt = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=value)
+        else:
+            dt = datetime.fromisoformat(str(value))
+            if dt.tzinfo is None:
+                require(not with_zone, "Expected timestamp with timezone")
+                dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.astimezone(timezone.utc)
+        return dt.isoformat() if with_zone else dt.replace(tzinfo=None).isoformat(sep=" ")
+    except (ValueError, OverflowError, TypeError) as exc:
+        raise RejectedEvent("Invalid timestamp") from exc
+
+
+def decode(event):
+    table = event.get("table_name")
+    op = event.get("op")
+    require(table in KEYS and op in ("c", "u", "d"), "Unsupported table or operation")
+    require(bool(re.fullmatch(r"[0-9a-f]{64}", str(event.get("event_id")))) and event.get("source_lsn") is not None
+            and event.get("transaction_order") is not None and event.get("event_time") is not None,
+            "Invalid event identity or source ordering")
+    try:
+        key_object = json.loads(event["key_json"])
+        key_object = key_object.get("payload", key_object)
+        key = text(key_object[KEYS[table]])
+        record = json.loads(event["before_json"] if op == "d" else event["after_json"])
+        require(isinstance(record, dict) and text(record.get(KEYS[table])) == key, "Payload/key mismatch")
+    except (TypeError, KeyError, AttributeError, json.JSONDecodeError) as exc:
+        raise RejectedEvent("Invalid CDC key or payload") from exc
+    if op == "d":
+        require(table == "transactions", "Dimension deletion requires a separate retention policy")
+        return key, {}
+    if table == "transactions":
+        try:
+            amount = Decimal(str(record["amount"]))
+            require(amount.is_finite() and 0 < amount < Decimal("10000000000000000")
+                    and amount == amount.quantize(Decimal("0.01")), "Invalid amount")
+            require(type(record["is_fraud"]) is bool, "Invalid fraud indicator")
+            number = int(record["source_row_number"])
+            require(number >= 0, "Invalid source row")
+            return key, {
+                "transaction_id": key, "card_token": text(record.get("card_token")),
+                "merchant_key": text(record.get("merchant_key")),
+                "transaction_category": text(record.get("transaction_category")).lower(),
+                "amount": amount, "is_fraud": record["is_fraud"],
+                "transaction_timestamp": timestamp(record["transaction_timestamp"]),
+                "source_file": text(record.get("source_file")), "source_row_number": number,
+                "ingested_at": timestamp(record["ingested_at"], True)
+            }
+        except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
+            raise RejectedEvent("Invalid transaction payload") from exc
+    attrs = {
+        KEYS[table]: key, "first_seen_at": timestamp(record.get("first_seen_at")),
+        "last_seen_at": timestamp(record.get("last_seen_at")),
+        "updated_at": timestamp(record.get("updated_at"), True)
+    }
+    require(attrs["first_seen_at"] <= attrs["last_seen_at"], "Invalid activity timestamps")
+    if table == "cardholders":
+        state = text(record.get("state"), False)
+        attrs.update(city=text(record.get("city"), False), state=state.upper() if state else None,
+                     occupation=text(record.get("occupation"), False))
+    else:
+        attrs["merchant_name"] = text(record.get("merchant_name"))
+    return key, attrs
+
+
+def event_order(event):
+    # Source position, not ingestion timestamp or cross-topic Kafka offset.
+    return int(event["source_lsn"]), int(event["transaction_order"])
+
 
-CATALOG = "financial_lakehouse"
-
-CDC_PATH = (
-    f"/Volumes/{CATALOG}/landing/"
-    "cdc_files/cdc_batch_001"
-)
-
-BRONZE_CDC = f"{CATALOG}.bronze.cdc_events"
-
-SILVER_CDC = f"{CATALOG}.silver.cdc_events"
-
-spark.conf.set("spark.sql.session.timeZone", "UTC")
-
-landing_df = (
-    spark.read
-    .parquet(CDC_PATH)
-    .withColumn(
-        "_bronze_ingested_at",
-        F.current_timestamp()
-    )
-)
-
-assert landing_df.count() == 5
-
-display(
-    landing_df.groupBy(
-        "table_name", "op"
-    ).count()
-)
-
-# COMMAND ----------
-
-# DBTITLE 1,Ingest CDC events into Bronze
-landing_df.createOrReplaceTempView(
-    "staged_bronze_cdc"
-)
-
-spark.sql(f"""
-    CREATE TABLE IF NOT EXISTS {BRONZE_CDC}
-
-    USING DELTA
-
-    AS SELECT *
-    FROM staged_bronze_cdc
-    WHERE 1 = 0
-""")
-
-spark.sql(f"""
-    MERGE INTO {BRONZE_CDC} AS target
-
-    USING staged_bronze_cdc AS source
-
-    ON target.topic = source.topic
-
-    AND target.partition = source.partition
-
-    AND target.offset = source.offset
-
-    WHEN NOT MATCHED THEN
-        INSERT *
-""")
-
-display(
-    spark.table(BRONZE_CDC)
-    .groupBy("table_name", "op")
-    .count()
-)
-
-assert spark.table(BRONZE_CDC).count() == 5
-
-print("Bronze CDC ingestion: PASSED")
-
-# COMMAND ----------
-
-# DBTITLE 1,Validate and deduplicate Silver CDC events
-bronze_cdc = spark.table(BRONZE_CDC)
-
-invalid_events = bronze_cdc.filter(
-    F.col("event_id").isNull()
-    | F.col("event_time").isNull()
-    | F.col("source_lsn").isNull()
-    | F.col("key_json").isNull()
-    | F.col("op").isNull()
-    | (~F.col("op").isin("c", "u", "d"))
-    | (
-        F.col("op").isin("c", "u")
-        & F.col("after_json").isNull()
-    )
-    | (
-        (F.col("op") == "d")
-        & F.col("before_json").isNull()
-    )
-)
-
-assert invalid_events.count() == 0, (
-    "Invalid CDC records found."
-)
-
-dedup_window = (
-    Window.partitionBy("event_id")
-    .orderBy("partition", "offset")
-)
-
-silver_stage = (
-    bronze_cdc
-    .withColumn(
-        "_row_number",
-        F.row_number().over(dedup_window)
-    )
-    .filter(F.col("_row_number") == 1)
-    .drop("_row_number")
-    .withColumn(
-        "_silver_processed_at",
-        F.current_timestamp()
-    )
-)
-
-silver_stage.createOrReplaceTempView(
-    "staged_silver_cdc"
-)
-
-spark.sql(f"""
-    CREATE TABLE IF NOT EXISTS {SILVER_CDC}
-
-    USING DELTA
-
-    AS SELECT *
-    FROM staged_silver_cdc
-    WHERE 1 = 0
-""")
-
-spark.sql(f"""
-    MERGE INTO {SILVER_CDC} AS target
-
-    USING staged_silver_cdc AS source
-
-    ON target.event_id = source.event_id
-
-    WHEN NOT MATCHED THEN
-        INSERT *
-""")
-
-assert spark.table(SILVER_CDC).count() == 5
-
-print("Silver CDC validation and deduplication: PASSED")
-
-# COMMAND ----------
-
-# DBTITLE 1,Validate CDC event history
-display(
-    spark.table(SILVER_CDC)
-    .select(
-        "table_name",
-        "op",
-        "source_lsn",
-        "transaction_order",
-        "event_time",
-        "offset",
-        "before_json",
-        "after_json"
-    )
-    .orderBy(
-        "source_lsn",
-        "transaction_order"
-    )
-)
-
-# COMMAND ----------
-
-display(
-    spark.table(SILVER_CDC)
-    .groupBy("table_name", "op")
-    .count()
-)
-
-# COMMAND ----------
-
-# DBTITLE 1,Initialize target configuration
-from pyspark.sql import functions as F
-from pyspark.sql.window import Window
-from decimal import Decimal
-import hashlib
-
-CATALOG = "financial_lakehouse"
-
-CDC_EVENTS = f"{CATALOG}.silver.cdc_events"
-
-SILVER_CARD = f"{CATALOG}.silver.cardholders"
-SILVER_TX = f"{CATALOG}.silver.transactions"
-
-CARD_DIM = f"{CATALOG}.gold.dim_cardholder"
-MERCHANT_DIM = f"{CATALOG}.gold.dim_merchant"
-CATEGORY_DIM = f"{CATALOG}.gold.dim_category"
-DATE_DIM = f"{CATALOG}.gold.dim_date"
-FACT_TABLE = f"{CATALOG}.gold.fact_transactions"
-
-AUDIT_TABLE = f"{CATALOG}.control.cdc_applied_events"
-
-BATCH_ID = "cdc_batch_001"
-
-spark.conf.set("spark.sql.session.timeZone", "UTC")
-
-events = spark.table(CDC_EVENTS)
-
-assert events.count() == 5
-
-def after(field):
-    return F.get_json_object(
-        "after_json", f"$.{field}"
-    )
-
-print("CDC configuration initialized.")
-
-# COMMAND ----------
-
-# DBTITLE 1,Apply cardholder SCD Type 2 change
-card_changes = (
-    events.filter(
-        (F.col("table_name") == "cardholders")
-        & (F.col("op") == "u")
-    )
-    .select(
-        "event_id",
-        F.trim(after("card_token")).alias("card_token"),
-        F.trim(after("city")).alias("city"),
-        F.upper(F.trim(after("state"))).alias("state"),
-        F.trim(after("occupation")).alias("occupation"),
-        after("updated_at").alias("updated_at_text")
-    )
-)
-
-assert card_changes.count() == 1
-
-event = card_changes.first()
-
-event_id = event["event_id"]
-
-effective_time = (
-    F.lit(event["updated_at_text"])
-    .cast("timestamp")
-    .cast("timestamp_ntz")
-)
-
-already_applied = (
-    spark.table(CARD_DIM)
-    .filter(F.col("_snapshot_id") == event_id)
-    .count()
-)
-
-assert already_applied <= 1
-
-if already_applied == 0:
-
-    current = (
-        spark.table(CARD_DIM)
-        .filter(
-            (F.col("card_token") == event["card_token"])
-            & F.col("is_current")
-        )
-    )
-
-    assert current.count() == 1
-
-    assert current.filter(
-        F.col("effective_from") >= effective_time
-    ).count() == 0
-
-    next_sk = (
-        spark.table(CARD_DIM)
-        .agg(F.max("cardholder_sk"))
-        .first()[0] + 1
-    )
-
-    expire_stage = (
-        current
-        .withColumn("effective_to", effective_time)
-        .withColumn(
-            "_merge_sk",
-            F.col("cardholder_sk")
-        )
-    )
-
-    insert_stage = (
-        current
-        .withColumn(
-            "cardholder_sk",
-            F.lit(next_sk).cast("long")
-        )
-        .withColumn("city", F.lit(event["city"]))
-        .withColumn("state", F.lit(event["state"]))
-        .withColumn(
-            "occupation",
-            F.lit(event["occupation"])
-        )
-        .withColumn(
-            "attribute_hash",
-            F.sha2(
-                F.to_json(
-                    F.struct(
-                        "city", "state", "occupation"
-                    ),
-                    {"ignoreNullFields": "false"}
-                ),
-                256
-            )
-        )
-        .withColumn("effective_from", effective_time)
-        .withColumn(
-            "effective_to",
-            F.lit(None).cast("timestamp_ntz")
-        )
-        .withColumn("is_current", F.lit(True))
-        .withColumn("history_source", F.lit("CDC"))
-        .withColumn(
-            "updated_at",
-            F.lit(event["updated_at_text"]).cast("timestamp")
-        )
-        .withColumn("_snapshot_id", F.lit(event_id))
-        .withColumn(
-            "_gold_created_at",
-            F.current_timestamp()
-        )
-        .withColumn(
-            "_merge_sk",
-            F.lit(None).cast("long")
-        )
-    )
-
-    stage = expire_stage.unionByName(insert_stage)
-
-    stage.createOrReplaceTempView(
-        "staged_cdc_cardholder"
-    )
-
-    dim_columns = spark.table(CARD_DIM).columns
-
-    insert_columns = ", ".join(
-        f"`{c}`" for c in dim_columns
-    )
-
-    insert_values = ", ".join(
-        f"source.`{c}`" for c in dim_columns
-    )
-
-    spark.sql(f"""
-        MERGE INTO {CARD_DIM} AS target
-
-        USING staged_cdc_cardholder AS source
-
-        ON target.cardholder_sk = source._merge_sk
-
-        WHEN MATCHED AND target.is_current = true
-
-        THEN UPDATE SET
-            target.effective_to = source.effective_to,
-            target.is_current = false
-
-        WHEN NOT MATCHED
-            AND source._merge_sk IS NULL
-
-        THEN INSERT ({insert_columns})
-        VALUES ({insert_values})
-    """)
-
-    print("New SCD Type 2 version inserted.")
-
-else:
-
-    print("CDC dimension event already applied.")
-
-
-# Synchronize current Silver cardholder record.
-
-card_changes.createOrReplaceTempView(
-    "staged_silver_cardholder_cdc"
-)
-
-spark.sql(f"""
-    MERGE INTO {SILVER_CARD} AS target
-
-    USING staged_silver_cardholder_cdc AS source
-
-    ON target.card_token = source.card_token
-
-    WHEN MATCHED AND (
-        target.updated_at IS NULL
-        OR target.updated_at <
-            CAST(source.updated_at_text AS TIMESTAMP)
-    )
-
-    THEN UPDATE SET
-
-        target.city = source.city,
-        target.state = source.state,
-        target.occupation = source.occupation,
-
-        target.updated_at =
-            CAST(source.updated_at_text AS TIMESTAMP),
-
-        target._snapshot_id = source.event_id,
-
-        target._silver_processed_at =
-            current_timestamp()
-""")
-
-display(
-    spark.table(CARD_DIM)
-    .filter(F.col("card_token") == event["card_token"])
-    .select(
-        "cardholder_sk",
-        "city",
-        "effective_from",
-        "effective_to",
-        "is_current",
-        "history_source"
-    )
-    .orderBy("effective_from")
-)
-
-# COMMAND ----------
-
-# DBTITLE 1,Process transaction INSERT, UPDATE and DELETE events
-tx_events = (
-    events
-    .filter(F.col("table_name") == "transactions")
-    .withColumn(
-        "transaction_id",
-        F.get_json_object(
-            "key_json", "$.transaction_id"
-        )
-    )
-)
-
-assert tx_events.count() == 4
-
-assert tx_events.filter(
-    F.col("transaction_id").isNull()
-).count() == 0
-
-# All transactions currently use a single Kafka partition.
-
-assert tx_events.select("partition").distinct().count() == 1
-
-# Resolve the final state for each transaction.
-
-latest_window = (
-    Window.partitionBy("transaction_id")
-    .orderBy(F.col("offset").desc())
-)
-
-latest_events = (
-    tx_events
-    .withColumn(
-        "_rn",
-        F.row_number().over(latest_window)
-    )
-    .filter(F.col("_rn") == 1)
-    .drop("_rn")
-)
-
-display(
-    latest_events.select(
-        "transaction_id",
-        "op",
-        "offset"
-    )
-)
-
-silver_stage = latest_events.select(
-
-    "transaction_id",
-
-    F.trim(after("card_token")).alias("card_token"),
-
-    F.trim(after("merchant_key")).alias("merchant_key"),
-
-    F.lower(
-        F.trim(after("transaction_category"))
-    ).alias("transaction_category"),
-
-    after("amount").cast("decimal(18,2)").alias("amount"),
-
-    after("is_fraud").cast("boolean").alias("is_fraud"),
-
-    F.timestamp_micros(
-        after("transaction_timestamp").cast("long")
-    ).cast("timestamp_ntz").alias("transaction_timestamp"),
-
-    after("source_file").alias("source_file"),
-
-    after("source_row_number").cast("long").alias(
-        "source_row_number"
-    ),
-
-    after("ingested_at").cast("timestamp").alias(
-        "ingested_at"
-    ),
-
-    F.concat(
-        F.lit("kafka://"),
-        F.col("topic"),
-        F.lit("/"),
-        F.col("partition").cast("string"),
-        F.lit("/"),
-        F.col("offset").cast("string")
-    ).alias("_source_file_path"),
-
-    F.col("topic").alias("_source_file_name"),
-
-    F.col("kafka_timestamp").alias(
-        "_source_file_modified_at"
-    ),
-
-    "_bronze_ingested_at",
-
-    F.lit("postgresql_cdc").alias("_source_system"),
-
-    F.col("event_id").alias("_snapshot_id"),
-
-    F.current_timestamp().alias("_silver_processed_at"),
-
-    "op"
-)
-
-silver_upserts = silver_stage.filter(
-    F.col("op").isin("c", "u")
-)
-
-invalid_upserts = silver_upserts.filter(
-    F.col("transaction_id").isNull()
-    | F.col("card_token").isNull()
-    | F.col("merchant_key").isNull()
-    | F.col("transaction_category").isNull()
-    | F.col("amount").isNull()
-    | (F.col("amount") <= 0)
-    | F.col("is_fraud").isNull()
-    | F.col("transaction_timestamp").isNull()
-    | F.col("ingested_at").isNull()
-)
-
-assert invalid_upserts.count() == 0
-
-target_columns = spark.table(SILVER_TX).columns
-
-silver_stage = silver_stage.select(
-    *target_columns, "op"
-)
-
-
-def merge_cdc(target_table, stage_df):
-
-    columns = spark.table(target_table).columns
-
-    stage_df.createOrReplaceTempView(
-        "staged_cdc_merge"
-    )
-
-    updates = ", ".join(
-        f"target.`{c}` = source.`{c}`"
-        for c in columns
-        if c != "transaction_id"
-    )
-
-    insert_columns = ", ".join(
-        f"`{c}`" for c in columns
-    )
-
-    insert_values = ", ".join(
-        f"source.`{c}`" for c in columns
-    )
-
-    spark.sql(f"""
-        MERGE INTO {target_table} AS target
-
-        USING staged_cdc_merge AS source
-
-        ON target.transaction_id = source.transaction_id
-
-        WHEN MATCHED AND source.op = 'd'
-
-        THEN DELETE
-
-        WHEN MATCHED AND source.op IN ('c', 'u')
-
-        THEN UPDATE SET {updates}
-
-        WHEN NOT MATCHED AND source.op IN ('c', 'u')
-
-        THEN INSERT ({insert_columns})
-        VALUES ({insert_values})
-    """)
-
-
-merge_cdc(SILVER_TX, silver_stage)
-
-print("Silver transaction CDC applied successfully.")
-
-# COMMAND ----------
-
-# DBTITLE 1,Apply CDC to Gold fact table
-t = silver_stage.filter(
-    F.col("op").isin("c", "u")
-).alias("t")
-
-c = spark.table(CARD_DIM).alias("c")
-m = spark.table(MERCHANT_DIM).alias("m")
-cat = spark.table(CATEGORY_DIM).alias("cat")
-d = spark.table(DATE_DIM).alias("d")
-
-gold_upserts = (
-    t.join(
-        c,
-        (
-            F.col("t.card_token") == F.col("c.card_token")
-        )
-        & (
-            F.col("t.transaction_timestamp")
-            >= F.col("c.effective_from")
-        )
-        & (
-            F.col("c.effective_to").isNull()
-            | (
-                F.col("t.transaction_timestamp")
-                < F.col("c.effective_to")
-            )
-        ),
-        "left"
-    )
-    .join(
-        m,
-        F.col("t.merchant_key")
-        == F.col("m.merchant_key"),
-        "left"
-    )
-    .join(
-        cat,
-        F.col("t.transaction_category")
-        == F.col("cat.category_name"),
-        "left"
-    )
-    .join(
-        d,
-        F.to_date("t.transaction_timestamp")
-        == F.col("d.full_date"),
-        "left"
-    )
-    .select(
-        F.col("t.transaction_id"),
-        F.col("c.cardholder_sk"),
-        F.col("m.merchant_sk"),
-        F.col("cat.category_sk"),
-        F.col("d.date_key"),
-        F.col("t.transaction_timestamp"),
-        F.col("t.amount"),
-        F.col("t.is_fraud"),
-        F.col("t.source_file"),
-        F.col("t.source_row_number"),
-        F.col("t.ingested_at").alias("source_ingested_at"),
-        F.col("t._snapshot_id"),
-        F.current_timestamp().alias("_gold_loaded_at"),
-        F.col("t.op")
-    )
-)
-
-assert gold_upserts.count() == 1
-
-assert gold_upserts.filter(
-    F.col("cardholder_sk").isNull()
-    | F.col("merchant_sk").isNull()
-    | F.col("category_sk").isNull()
-    | F.col("date_key").isNull()
-).count() == 0, "Missing dimension key"
-
-# Prepare DELETE records.
-
-gold_deletes = silver_stage.filter(
-    F.col("op") == "d"
-).select(
-    "transaction_id", "op"
-)
-
-for field in spark.table(FACT_TABLE).schema:
-
-    if field.name not in gold_deletes.columns:
-
-        gold_deletes = gold_deletes.withColumn(
-            field.name,
-            F.lit(None).cast(field.dataType)
-        )
-
-fact_columns = spark.table(FACT_TABLE).columns
-
-gold_stage = (
-    gold_upserts.select(*fact_columns, "op")
-    .unionByName(
-        gold_deletes.select(*fact_columns, "op")
-    )
-)
-
-merge_cdc(FACT_TABLE, gold_stage)
-
-print("Gold CDC MERGE completed successfully.")
-
-display(
-    spark.table(FACT_TABLE)
-    .filter(
-        F.col("source_file") == "SIMULATED_CDC_BATCH_001"
-    )
-    .select(
-        "transaction_id",
-        "cardholder_sk",
-        "amount",
-        "is_fraud",
-        "transaction_timestamp"
-    )
-)
-
-# COMMAND ----------
-
-# DBTITLE 1,Final source-to-target reconciliation
-def get_metrics(table):
-
-    return spark.table(table).agg(
-        F.count("*").alias("total_transactions"),
-        F.countDistinct("transaction_id").alias(
-            "unique_transactions"
-        ),
-        F.sum("amount").alias("total_amount"),
-        F.sum(
-            F.when(F.col("is_fraud"), 1)
-            .otherwise(0)
-        ).alias("fraud_count")
-    )
-
-
-for table in [SILVER_TX, FACT_TABLE]:
-
-    result = get_metrics(table).first()
-
-    assert result["total_transactions"] == 1852398
-
-    assert result["unique_transactions"] == 1852398
-
-    assert result["total_amount"] == Decimal(
-        "129785760.26"
-    )
-
-    assert result["fraud_count"] == 9652
-
-    print(f"{table}: PASSED")
-
-    display(get_metrics(table))
-
-
-# Validate SCD2 dimension.
-
-dim = spark.table(CARD_DIM)
-
-assert dim.count() == 1002
-
-assert dim.filter(F.col("is_current")).count() == 999
-
-assert (
-    dim.filter(F.col("is_current"))
-    .groupBy("card_token")
-    .count()
-    .filter(F.col("count") != 1)
-    .count()
-) == 0
-
-
-# Verify INSERT, UPDATE and DELETE final state.
-
-surviving_id = hashlib.md5(
-    b"finflow-cdc-transaction-1"
-).hexdigest()
-
-deleted_id = hashlib.md5(
-    b"finflow-cdc-transaction-2"
-).hexdigest()
-
-for table in [SILVER_TX, FACT_TABLE]:
-
-    df = spark.table(table)
-
-    assert df.filter(
-        F.col("transaction_id") == deleted_id
-    ).count() == 0
-
-    surviving = df.filter(
-        F.col("transaction_id") == surviving_id
-    )
-
-    assert surviving.count() == 1
-
-    assert surviving.first()["amount"] == Decimal("52.50")
-
-fact = spark.table(FACT_TABLE).filter(
-    F.col("transaction_id") == surviving_id
-).first()
-
-assert fact["cardholder_sk"] == 1002
-
-print("CDC reconciliation: PASSED")
-print("SCD Type 2 validation: PASSED")
-print("INSERT validation: PASSED")
-print("UPDATE validation: PASSED")
-print("DELETE final-state validation: PASSED")
-
-# COMMAND ----------
-
-# DBTITLE 1,Record applied CDC events
-audit_events = (
-    events.select(
-        "event_id",
-        "topic",
-        "partition",
-        "offset",
-        "op",
-        "source_lsn",
-        "table_name"
-    )
-    .withColumn("batch_id", F.lit(BATCH_ID))
-    .withColumn("status", F.lit("SUCCESS"))
-    .withColumn("applied_at", F.current_timestamp())
-)
-
-audit_events.createOrReplaceTempView(
-    "staged_applied_cdc_events"
-)
-
-spark.sql(f"""
-    CREATE TABLE IF NOT EXISTS {AUDIT_TABLE}
-
-    USING DELTA
-
-    AS SELECT *
-    FROM staged_applied_cdc_events
-    WHERE 1 = 0
-""")
-
-spark.sql(f"""
-    MERGE INTO {AUDIT_TABLE} AS target
-
-    USING staged_applied_cdc_events AS source
-
-    ON target.event_id = source.event_id
-
-    WHEN NOT MATCHED THEN
-        INSERT *
-""")
-
-assert spark.table(AUDIT_TABLE).count() == 5
-
-display(spark.table(AUDIT_TABLE))
-
-print("CDC audit successfully committed.")
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC
+def check_order(incoming, previous):
+    if previous is not None:
+        require(incoming > previous, "Stale or ambiguous event ordering; manual review required")
+
+
+def same_attributes(old, new):
+    return all(old.get(field) == new.get(field) for field in ("city", "state", "occupation"))
+
+
+def run(spark, dbutils):
+    from pyspark.sql import functions as F
+    from pyspark.sql.window import Window
+
+    dbutils.widgets.text("catalog", "financial_lakehouse")
+    dbutils.widgets.text("batch_id", "")
+    dbutils.widgets.text("max_events", "500")
+    catalog = dbutils.widgets.get("catalog")
+    batch_id = dbutils.widgets.get("batch_id")
+    max_events = int(dbutils.widgets.get("max_events"))
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", catalog):
+        raise ValueError("Invalid catalog")
+    if not re.fullmatch(r"cdc_[0-9]{12}_[0-9a-f]{16}", batch_id):
+        raise ValueError("Pass a valid immutable outbox batch ID")
+    if not 1 <= max_events <= 10000:
+        raise ValueError("max_events must be between 1 and 10000")
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
+    root = f"/Volumes/{catalog}/landing/cdc_files/{batch_id}"
+    manifest = json.loads(dbutils.fs.head(f"{root}/manifest.json", 100000))
+    if manifest["batch_id"] != batch_id or not 0 < manifest["row_count"] <= max_events:
+        raise ValueError("Invalid batch manifest or batch above safety limit")
+    files = [item["name"] for item in manifest["files"]]
+    if not files or len(files) != len(set(files)) or any(not re.fullmatch(r"part-[\w.-]+\.parquet", name) for name in files):
+        raise ValueError("Invalid Parquet manifest")
+    landing = spark.read.parquet(*[f"{root}/{name}" for name in files]).withColumn(
+        "_bronze_ingested_at", F.current_timestamp())
+    if landing.count() != manifest["row_count"]:
+        raise ValueError("Landing row count does not match the manifest")
+
+    bronze = f"{catalog}.bronze.cdc_events"
+    silver_log = f"{catalog}.silver.cdc_events"
+    legacy = f"{catalog}.control.cdc_applied_events"
+    progress = f"{catalog}.control.cdc_event_progress"
+    quarantine = f"{catalog}.silver.cdc_quarantine"
+    fact = f"{catalog}.gold.fact_transactions"
+    silver_tx = f"{catalog}.silver.transactions"
+    card_dim = f"{catalog}.gold.dim_cardholder"
+    merch_dim = f"{catalog}.gold.dim_merchant"
+    cat_dim = f"{catalog}.gold.dim_category"
+    date_dim = f"{catalog}.gold.dim_date"
+
+    def stage(df, target):
+        # Explicit typed projection for the existing workspace's schema.
+        return df.select(*spark.table(target).columns)
+
+    def merge(df, target, keys, update=False):
+        if not spark.catalog.tableExists(target):
+            df.limit(0).createOrReplaceTempView("finflow_empty_stage")
+            spark.sql(f"CREATE TABLE IF NOT EXISTS {target} USING DELTA AS SELECT * FROM finflow_empty_stage")
+        df = stage(df, target)
+        df.createOrReplaceTempView("finflow_cdc_stage")
+        condition = " AND ".join(f"t.`{key}`=s.`{key}`" for key in keys)
+        update_sql = "WHEN MATCHED THEN UPDATE SET *" if update else ""
+        spark.sql(f"""MERGE INTO {target} t USING finflow_cdc_stage s ON {condition}
+                     {update_sql} WHEN NOT MATCHED THEN INSERT *""")
+
+    def values(target, data):
+        fields = spark.table(target).schema.fields
+        absent = [field.name for field in fields if field.name not in data]
+        if absent:
+            raise RuntimeError(f"Missing staging columns: {absent}")
+        return spark.range(1).select(*[
+            F.lit(data[field.name].isoformat(sep=" ") if isinstance(data[field.name], datetime) else data[field.name]).cast(field.dataType).alias(field.name) for field in fields
+        ])
+
+    def one(table, condition, allow_missing=False):
+        rows = spark.table(table).filter(condition).limit(2).collect()
+        require(len(rows) <= 1 and (allow_missing or len(rows) == 1), f"Missing or nonunique key in {table}")
+        return rows[0].asDict() if rows else None
+
+    def next_sk(table, field):
+        return int(spark.table(table).agg(F.max(field)).first()[0] or 0) + 1
+
+    def now():
+        return datetime.now(timezone.utc).isoformat()
+
+    def meta(e):
+        return {"_source_file_path": f"kafka://{e['topic']}/{e['partition']}/{e['offset']}",
+                "_source_file_name": e["topic"], "_source_file_modified_at": e["kafka_timestamp"],
+                "_bronze_ingested_at": e["_bronze_ingested_at"], "_source_system": "postgresql_cdc",
+                "_snapshot_id": e["event_id"], "_silver_processed_at": now()}
+
+    def record_progress(e, key, batch, legacy_record=False):
+        df = spark.createDataFrame(
+            [(e["event_id"], e["table_name"], key, int(e["source_lsn"]),
+              int(e["transaction_order"]), batch, "LEGACY" if legacy_record else "SUCCESS")],
+            "event_id string, table_name string, business_key string, source_lsn long, transaction_order long, batch_id string, status string"
+        ).withColumn("applied_at", F.current_timestamp())
+        merge(df, progress, ["event_id"])
+
+    def reject(e, reason):
+        df = spark.createDataFrame(
+            [(e.get("topic"), e.get("partition"), e.get("offset"), e.get("event_id"), batch_id, reason)],
+            "topic string, partition int, offset long, event_id string, batch_id string, reason string"
+        ).withColumn("quarantined_at", F.current_timestamp())
+        merge(df, quarantine, ["topic", "partition", "offset"])
+
+    # Store raw events by Kafka location; event-ID deduplication belongs to Silver.
+    merge(landing.dropDuplicates(["topic", "partition", "offset"]), bronze, ["topic", "partition", "offset"])
+    # Materialize a bounded batch on the driver; not intended for high-throughput production.
+    rows = [r.asDict() for r in landing.orderBy("topic", "partition", "offset").collect()]
+    decoded = {}
+    for row in rows:
+        try:
+            key, payload = decode(row)
+            identity = row["event_id"]
+            if identity in decoded:
+                require(decoded[identity][1:] == (key, payload), "Conflicting duplicate event")
+            else:
+                decoded[identity] = (row, key, payload)
+        except RejectedEvent as exc:
+            reject(row, str(exc))
+            raise RuntimeError("CDC batch quarantined; no new target changes applied") from exc
+
+    dedup = (landing.withColumn("_rank", F.row_number().over(
+        Window.partitionBy("event_id").orderBy("topic", "partition", "offset")))
+        .filter(F.col("_rank") == 1).drop("_rank")
+        .withColumn("_silver_processed_at", F.current_timestamp()))
+    if spark.catalog.tableExists(silver_log):
+        fields = ("table_name", "op", "key_json", "before_json", "after_json", "source_lsn", "transaction_order")
+        from functools import reduce
+        conflict_condition = reduce(lambda a, b: a | b,
+            [~F.col(f"n.{c}").eqNullSafe(F.col(f"o.{c}")) for c in fields])
+        conflict = (dedup.alias("n").join(spark.table(silver_log).alias("o"), "event_id")
+                    .filter(conflict_condition).select("n.*").limit(1).collect())
+        if conflict:
+            reject(conflict[0].asDict(), "Event ID already exists with a different payload")
+            raise RuntimeError("Conflicting CDC event identity")
+    merge(dedup, silver_log, ["event_id"])
+
+    # Import the old successful demonstration audit exactly once per event.
+    spark.sql(f"""CREATE TABLE IF NOT EXISTS {progress} (
+        event_id STRING, table_name STRING, business_key STRING, source_lsn BIGINT,
+        transaction_order BIGINT, batch_id STRING, status STRING, applied_at TIMESTAMP
+    ) USING DELTA""")
+    if spark.catalog.tableExists(legacy):
+        old = (spark.table(legacy).filter(F.col("status") == "SUCCESS")
+               .select("event_id").distinct().join(spark.table(progress).select("event_id"), "event_id", "left_anti")
+               .join(spark.table(silver_log), "event_id", "left"))
+        old_rows = old.limit(max_events + 1).collect()
+        if len(old_rows) > max_events:
+            raise RuntimeError("Legacy audit migration exceeds the notebook safety limit")
+        for r in old_rows:
+            e = r.asDict()
+            key, _ = decode(e)
+            record_progress(e, key, "legacy_demo", legacy_record=True)
+
+    def ensure_date(date):
+        # Preserve a complete date spine even when a future transaction arrives.
+        bounds = spark.table(date_dim).agg(F.min("full_date"), F.max("full_date")).first()
+        from datetime import date as Date
+        point = Date.fromisoformat(date)
+        start = min(point, bounds[0]) if bounds[0] else point
+        end = max(point, bounds[1]) if bounds[1] else point
+        if bounds[0] == start and bounds[1] == end:
+            return
+        require((end - start).days <= 36525, "Date range exceeds safety limit")
+        d = spark.range(1).select(F.explode(F.sequence(F.lit(start), F.lit(end))).alias("full_date"))
+        d = (d.withColumn("date_key", F.date_format("full_date", "yyyyMMdd").cast("int"))
+               .withColumn("year", F.year("full_date")).withColumn("quarter", F.quarter("full_date"))
+               .withColumn("month", F.month("full_date")).withColumn("month_name", F.date_format("full_date", "MMMM"))
+               .withColumn("day_of_month", F.dayofmonth("full_date")).withColumn("day_name", F.date_format("full_date", "EEEE"))
+               .withColumn("day_of_week", F.dayofweek("full_date")).withColumn("is_weekend", F.dayofweek("full_date").isin(1, 7)))
+        merge(d, date_dim, ["date_key"])
+
+    def apply_card(e, key, payload):
+        current = one(card_dim, (F.col("card_token") == key) & F.col("is_current"), allow_missing=True)
+        applied = one(card_dim, F.col("_snapshot_id") == e["event_id"], allow_missing=True)
+        if not applied:
+            if current:
+                require(timestamp(payload["updated_at"]) >= timestamp(current["updated_at"]), "Cardholder source timestamp regressed")
+            if current and same_attributes(current, payload):
+                # Update only metadata; do not open a new SCD2 version.
+                update = {**current, "last_seen_at": payload["last_seen_at"], "updated_at": payload["updated_at"]}
+                merge(values(card_dim, update), card_dim, ["cardholder_sk"], update=True)
+            else:
+                effective = timestamp(payload["updated_at"]) if current else payload["first_seen_at"]
+                if current:
+                    require(effective > timestamp(current["effective_from"]), "Out-of-order SCD2 effective time")
+                    # No silent remapping of previously loaded facts to a retroactive new version.
+                    newer_facts = spark.table(fact).filter(
+                        (F.col("cardholder_sk") == current["cardholder_sk"]) &
+                        (F.col("transaction_timestamp") >= F.lit(effective).cast("timestamp_ntz"))).limit(1).count()
+                    require(newer_facts == 0, "Retroactive dimension change requires fact restatement")
+                data = {**payload, "cardholder_sk": next_sk(card_dim, "cardholder_sk"),
+                        "effective_from": effective, "effective_to": None, "is_current": True,
+                        "history_source": "CDC", "_snapshot_id": e["event_id"], "_gold_created_at": now(),
+                        "attribute_hash": None}
+                inserted = values(card_dim, data).withColumn("attribute_hash", F.sha2(F.to_json(
+                    F.struct("city", "state", "occupation"), {"ignoreNullFields": "false"}), 256))
+                if current:
+                    expired = (values(card_dim, current)
+                               .withColumn("effective_to", F.lit(effective).cast("timestamp_ntz"))
+                               .withColumn("is_current", F.lit(False))
+                               .withColumn("merge_sk", F.col("cardholder_sk")))
+                    staged = expired.unionByName(inserted.withColumn("merge_sk", F.lit(None).cast("long")))
+                    staged.createOrReplaceTempView("finflow_scd_stage")
+                    cs = spark.table(card_dim).columns
+                    col_names = ", ".join(f"`{c}`" for c in cs)
+                    col_values = ", ".join(f"s.`{c}`" for c in cs)
+                    spark.sql(f"""MERGE INTO {card_dim} t USING finflow_scd_stage s ON t.cardholder_sk=s.merge_sk
+                       WHEN MATCHED AND t.is_current THEN UPDATE SET t.effective_to=s.effective_to, t.is_current=false
+                       WHEN NOT MATCHED AND s.merge_sk IS NULL THEN INSERT ({col_names}) VALUES ({col_values})""")
+                else:
+                    merge(inserted, card_dim, ["cardholder_sk"])
+        silver_card = f"{catalog}.silver.cardholders"
+        merge(values(silver_card, {**payload, **meta(e)}), silver_card, ["card_token"], update=True)
+        check = one(card_dim, (F.col("card_token") == key) & F.col("is_current"))
+        require(same_attributes(check, payload), "Cardholder state validation failed")
+
+    def apply_merchant(e, key, payload):
+        old = one(merch_dim, F.col("merchant_key") == key, allow_missing=True)
+        if old:
+            require(timestamp(payload["updated_at"]) >= timestamp(old["updated_at"]), "Merchant source timestamp regressed")
+        data = {**payload, "merchant_sk": old["merchant_sk"] if old else next_sk(merch_dim, "merchant_sk"),
+                "_snapshot_id": e["event_id"], "_gold_created_at": old["_gold_created_at"] if old else now()}
+        merge(values(merch_dim, data), merch_dim, ["merchant_key"], update=True)
+        target = f"{catalog}.silver.merchants"
+        merge(values(target, {**payload, **meta(e)}), target, ["merchant_key"], update=True)
+
+    def apply_transaction(e, key, payload):
+        if e["op"] == "d":
+            for table in (silver_tx, fact):
+                spark.range(1).select(F.lit(key).alias("transaction_id")).createOrReplaceTempView("finflow_delete")
+                spark.sql(f"MERGE INTO {table} t USING finflow_delete s ON t.transaction_id=s.transaction_id WHEN MATCHED THEN DELETE")
+                require(spark.table(table).filter(F.col("transaction_id") == key).count() == 0, "Delete validation failed")
+            return
+        ts = F.lit(payload["transaction_timestamp"]).cast("timestamp_ntz")
+        card = one(card_dim, (F.col("card_token") == payload["card_token"]) &
+                   (F.col("effective_from") <= ts) & (F.col("effective_to").isNull() | (ts < F.col("effective_to"))))
+        merchant = one(merch_dim, F.col("merchant_key") == payload["merchant_key"])
+        category = one(cat_dim, F.col("category_name") == payload["transaction_category"], allow_missing=True)
+        if not category:
+            data = {"category_sk": next_sk(cat_dim, "category_sk"), "category_name": payload["transaction_category"],
+                    "_snapshot_id": e["event_id"], "_gold_created_at": now()}
+            merge(values(cat_dim, data), cat_dim, ["category_name"])
+            category = one(cat_dim, F.col("category_name") == payload["transaction_category"])
+        date = payload["transaction_timestamp"][:10]
+        ensure_date(date)
+        date_row = one(date_dim, F.col("full_date") == F.lit(date).cast("date"))
+        silver_data = {**payload, **meta(e)}
+        gold_data = {**payload, "cardholder_sk": card["cardholder_sk"], "merchant_sk": merchant["merchant_sk"],
+                     "category_sk": category["category_sk"], "date_key": date_row["date_key"],
+                     "source_ingested_at": payload["ingested_at"], "_snapshot_id": e["event_id"], "_gold_loaded_at": now()}
+        merge(values(silver_tx, silver_data), silver_tx, ["transaction_id"], update=True)
+        merge(values(fact, gold_data), fact, ["transaction_id"], update=True)
+        for table in (silver_tx, fact):
+            check = one(table, F.col("transaction_id") == key)
+            require(check["amount"] == payload["amount"] and check["is_fraud"] == payload["is_fraud"],
+                    "Transaction value validation failed")
+
+    # Idempotency: skip committed events; retry a partial event until both targets are consistent.
+    counts = {"applied": 0, "already_applied": 0}
+    for e, key, payload in sorted(decoded.values(), key=lambda v: (*event_order(v[0]), v[0]["event_id"])):
+        if one(progress, F.col("event_id") == e["event_id"], allow_missing=True):
+            counts["already_applied"] += 1
+            continue
+        previous = (spark.table(progress).filter((F.col("table_name") == e["table_name"]) & (F.col("business_key") == key))
+                    .orderBy(F.col("source_lsn").desc(), F.col("transaction_order").desc()).limit(1).collect())
+        try:
+            check_order(event_order(e), event_order(previous[0].asDict()) if previous else None)
+            {"cardholders": apply_card, "merchants": apply_merchant, "transactions": apply_transaction}[e["table_name"]](e, key, payload)
+        except RejectedEvent as exc:
+            reject(e, str(exc))
+            raise RuntimeError("CDC event quarantined; batch requires review") from exc
+        record_progress(e, key, batch_id)
+        counts["applied"] += 1
+
+    def metrics(table):
+        return spark.table(table).agg(F.count("*"), F.countDistinct("transaction_id"), F.sum("amount"),
+                                      F.sum(F.col("is_fraud").cast("int"))).first()
+    s, g = metrics(silver_tx), metrics(fact)
+    if tuple(s) != tuple(g) or g[0] != g[1]:
+        raise RuntimeError("Silver/Gold reconciliation failed")
+    print(json.dumps({**counts, "batch_id": batch_id, "transactions": g[0],
+                      "total_amount": str(g[2]), "fraud_count": g[3]}))
+
+
+# Databricks executes this notebook with spark and dbutils already available.
+if "spark" in globals() and "dbutils" in globals():
+    run(spark, dbutils)

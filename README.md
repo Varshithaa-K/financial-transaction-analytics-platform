@@ -5,6 +5,18 @@ demonstrating batch ingestion, change data capture, event
 processing, dimensional modelling, incremental loading, data
 quality, orchestration, and business intelligence.
 
+## Run the project
+
+- [Fresh installation guide](docs/FRESH_INSTALL.md)
+- [Phase 18 migration guide](docs/PHASE18_MIGRATION.md)
+- [Source-to-target mapping](docs/SOURCE_TO_TARGET.md)
+- [Validation evidence and remaining checks](docs/VALIDATION.md)
+
+Phase 18 adds parameterized historical/incremental notebooks, standalone source
+bootstrap, bounded immutable CDC outbox batches, event-level progress and reusable
+CDC target processing. Its live verification is pending; the figures below are
+from the original validated demonstration.
+
 ## Architecture
 
 ```mermaid
@@ -49,7 +61,7 @@ The project uses the synthetic Sparkov Credit Card
 Transactions dataset, supplemented with simulated incremental
 and CDC events.
 
-No real customer financial data is used.
+No real customer financial data is used. [Sparkov dataset download](https://www.kaggle.com/datasets/kartik2112/fraud-detection).
 
 ### Validated Data Metrics
 
@@ -115,7 +127,7 @@ Spark Structured Streaming processes Kafka events using:
 - Checkpoint-based recovery.
 - Deterministic event identifiers.
 - Watermark-based duplicate monitoring.
-- Parquet-based transfer to Databricks.
+- Parquet-based transfer to Databricks; Phase 18 adds immutable outbox batches.
 
 The CDC demonstration includes insert, update and delete
 events, with replay validation.
@@ -155,11 +167,12 @@ Airflow test in approximately 141 seconds.
 
 ## Automated Testing and CI
 
-GitHub Actions executes Python syntax validation and eight
+GitHub Actions executes Python syntax validation and initially ran eight
 Spark CDC unit tests covering event parsing, event identity,
 duplicates, inserts, updates, deletes, invalid metadata,
 and source metadata.
 
+The updated CI definition also includes four watermark tests and ten pure CDC validation tests.
 Tests run independently of Databricks credentials.
 
 ## Performance Optimization
@@ -193,9 +206,11 @@ Docker services and Databricks Free Edition.
 - Normal Airflow scheduler-driven execution encountered
   local macOS issues; the complete DAG was validated
   through a successful local Airflow DAG test.
-- The CDC replay notebook demonstrates the implemented
-  test scenarios rather than a generalized production
-  CDC framework.
+- The original replay notebook demonstrated specific test scenarios.
+  Phase 18 separates original read-only validation from a bounded,
+  single-writer reusable processor; live validation is pending.
+  Late or unsupported dimension changes are quarantined for review.
+  The watermark demonstration and CDC cutover must not overlap.
 - GitHub Actions provides continuous integration and
   automated testing, not automated production deployment.
 

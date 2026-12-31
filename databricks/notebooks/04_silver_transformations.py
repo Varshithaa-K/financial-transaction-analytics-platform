@@ -5,9 +5,16 @@ from pyspark.sql.window import Window
 from decimal import Decimal
 from functools import reduce
 
-CATALOG = "financial_lakehouse"
+import re
+dbutils.widgets.text("catalog", "financial_lakehouse")
+CATALOG = dbutils.widgets.get("catalog")
+if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", CATALOG):
+    raise ValueError("Invalid catalog name")
 
-SNAPSHOT_ID = "20261230T075600Z_0f3122b0"
+dbutils.widgets.text("snapshot_id", "")
+SNAPSHOT_ID = dbutils.widgets.get("snapshot_id")
+if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z_[0-9a-f]{8}", SNAPSHOT_ID):
+    raise ValueError("Supply the snapshot_id from the extraction manifest")
 
 BRONZE = f"{CATALOG}.bronze"
 

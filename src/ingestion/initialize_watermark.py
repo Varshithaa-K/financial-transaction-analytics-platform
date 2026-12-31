@@ -1,3 +1,5 @@
+import argparse
+import re
 import json
 
 from datetime import datetime, timezone
@@ -8,17 +10,6 @@ import pyarrow.parquet as pq
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-SNAPSHOT_ID = "20261230T075600Z_0f3122b0"
-
-SOURCE_FILE = (
-
-    PROJECT_ROOT
-    / "data"
-    / "extracts"
-    / SNAPSHOT_ID
-    / "transactions.parquet"
-
-)
 
 STATE_FILE = (
 
@@ -31,6 +22,14 @@ STATE_FILE = (
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--snapshot-id", required=True)
+    args = parser.parse_args()
+    SNAPSHOT_ID = args.snapshot_id
+    if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z_[0-9a-f]{8}", SNAPSHOT_ID):
+        raise ValueError("Invalid snapshot ID")
+    SOURCE_FILE = PROJECT_ROOT / "data" / "extracts" / SNAPSHOT_ID / "transactions.parquet"
+
 
     if STATE_FILE.exists():
 
@@ -61,6 +60,9 @@ def main():
 
         transaction_ids = batch.column(1).to_pylist()
 
+        if not timestamps:
+            continue
+
         batch_maximum = max(
             zip(timestamps, transaction_ids)
         )
@@ -76,6 +78,8 @@ def main():
             maximum_cursor = batch_maximum
 
 
+    if maximum_cursor is None:
+        raise ValueError("Cannot initialize the watermark from an empty snapshot")
     watermark_timestamp, watermark_id = maximum_cursor
 
 
@@ -103,13 +107,16 @@ def main():
     )
 
 
-    STATE_FILE.write_text(
+    temporary = STATE_FILE.with_suffix(".tmp")
+    temporary.write_text(
 
         json.dumps(state, indent=4),
 
         encoding="utf-8"
     )
 
+
+    temporary.replace(STATE_FILE)
 
     epoch = datetime(
         1970, 1, 1, tzinfo=timezone.utc
