@@ -1,102 +1,124 @@
 # FinFlow — Financial Transaction Analytics Platform
+
 [![CI](https://github.com/Varshithaa-K/financial-transaction-analytics-platform/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Varshithaa-K/financial-transaction-analytics-platform/actions/workflows/ci.yml)
-An end-to-end financial data engineering portfolio project
-demonstrating batch ingestion, change data capture, event
-processing, dimensional modelling, incremental loading, data
-quality, orchestration, and business intelligence.
 
-## Run the project
+An end-to-end financial data engineering platform combining batch
+ingestion, event-driven change data capture (CDC), dimensional
+modelling, and transaction analytics using Databricks, Apache Spark,
+Kafka, and Delta Lake.
 
-- [Fresh installation guide](docs/FRESH_INSTALL.md)
-- [Phase 18 migration guide](docs/PHASE18_MIGRATION.md)
-- [Source-to-target mapping](docs/SOURCE_TO_TARGET.md)
-- [Validation evidence and remaining checks](docs/VALIDATION.md)
+## Project Highlights
 
-Phase 18 adds parameterized historical/incremental notebooks, standalone source
-bootstrap, bounded immutable CDC outbox batches, event-level progress and reusable
-CDC target processing. Its live verification is pending; the figures below are
-from the original validated demonstration.
+| Metric | Result |
+|---|---:|
+| Transactions processed | 1,852,398 |
+| Duplicate transaction IDs | 0 |
+| Total transaction value | 129,785,760.26 |
+| Fraud transactions | 9,652 |
+| Automated unit tests | 22 |
+| Successful Airflow DAG execution | 90.87 seconds |
+
+Metrics represent validated development-environment demonstration runs.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    A[Sparkov Credit Card Dataset] --> B[PostgreSQL]
+    A[Sparkov Transaction Dataset] --> B[PostgreSQL]
+
     B --> C[Historical and Incremental Extraction]
     B --> D[Debezium CDC]
+
     D --> E[Apache Kafka]
     E --> F[Spark Structured Streaming]
-    C --> G[Databricks Landing Volumes]
-    F --> G
-    G --> H[Bronze Delta Tables]
-    H --> I[Silver Delta Tables]
-    I --> J[Gold Dimensional Model]
-    J --> K[Databricks SQL Warehouse]
-    K --> L[Tableau Dashboard]
-    M[Apache Airflow] -. Orchestrates CDC workflow .-> F
-    M -. Upload and job execution .-> G
-    N[GitHub Actions] -. Automated tests .-> F
+    F --> G[Immutable Parquet Outbox]
+
+    C --> H[Databricks Landing Volumes]
+    G --> H
+
+    H --> I[Bronze - Raw Data]
+    I --> J[Silver - Validated Data]
+    J --> K[Gold - Dimensional Model]
+
+    K --> L[Databricks SQL Warehouse]
+    L --> M[Tableau Dashboard]
+
+    N[Apache Airflow] -. Orchestrates CDC .-> F
+    N -. Uploads data .-> H
+    N -. Triggers processing job .-> K
 ```
+
+The platform supports two ingestion paths:
+
+- **Batch:** Historical snapshots and watermark-based incremental
+  extraction from PostgreSQL.
+- **CDC:** PostgreSQL logical replication through Debezium, Kafka,
+  and Spark Structured Streaming, with bounded Parquet batches
+  transferred to Databricks.
+
+Both paths feed the Delta Lake medallion architecture.
+
+## Quick Start
+
+Run the lightweight validation suite using Python 3.12 or 3.13.
+No Databricks credentials, Docker services, Java, or dataset
+downloads are required for these tests.
+
+```bash
+git clone https://github.com/Varshithaa-K/financial-transaction-analytics-platform.git
+cd financial-transaction-analytics-platform
+python3 -m unittest discover -s tests/unit -p 'test_watermark_commit.py' -v
+python3 -m unittest discover -s tests/unit -p 'test_cdc_processing.py' -v
+```
+
+Expected results:
+
+```text
+Ran 4 tests
+OK
+
+Ran 10 tests
+OK
+```
+
+These tests validate watermark management, CDC event handling,
+event ordering, invalid record rejection, and replay safety.
+
+For the complete environment, including PostgreSQL, Kafka,
+Airflow, Spark, and Databricks, follow the
+[Full Installation Guide](docs/FRESH_INSTALL.md).
 
 ## Technology Stack
 
-| Component | Technology |
+| Layer | Technologies |
 |---|---|
-| Source database | PostgreSQL |
-| Change data capture | Debezium |
-| Event broker | Apache Kafka |
+| Source | PostgreSQL |
+| CDC and messaging | Debezium, Apache Kafka |
 | Processing | PySpark, Spark SQL, Structured Streaming |
-| Lakehouse | Databricks, Delta Lake |
-| Data governance | Unity Catalog |
+| Storage | Databricks, Delta Lake, Parquet |
+| Governance | Unity Catalog |
 | Orchestration | Apache Airflow, Databricks Jobs |
 | Infrastructure | Docker Compose |
-| Continuous integration | GitHub Actions |
-| Testing | Python unittest, PySpark |
+| Testing and CI | Python unittest, GitHub Actions |
 | Visualization | Tableau |
-| Version control | Git and GitHub |
 
-## Dataset
+## Core Engineering Features
 
-The project uses the synthetic Sparkov Credit Card
-Transactions dataset, supplemented with simulated incremental
-and CDC events.
+- Historical and incremental data ingestion using composite
+  watermarks and source-to-target reconciliation.
+- Bronze, Silver, and Gold medallion architecture.
+- Event-driven CDC processing supporting transaction inserts,
+  updates, and deletes.
+- Checkpointing, deterministic event identifiers, immutable
+  outbox batches, and event-level progress tracking.
+- Delta Lake MERGE operations for incremental fact maintenance.
+- SCD Type 2 cardholder history with time-aware dimension lookups.
+- Schema validation, deduplication, quarantine handling,
+  and financial reconciliation.
+- Airflow orchestration and automated GitHub Actions testing.
+- Delta Lake optimization and Spark execution plan analysis.
 
-No real customer financial data is used. [Sparkov dataset download](https://www.kaggle.com/datasets/kartik2112/fraud-detection).
-
-### Validated Data Metrics
-
-| Metric | Historical baseline | After incremental and CDC tests |
-|---|---:|---:|
-| Transactions | 1,852,394 | 1,852,398 |
-| Unique transaction IDs | 1,852,394 | 1,852,398 |
-| Transaction value | 129,785,332.01 | 129,785,760.26 |
-| Fraud transactions | 9,651 | 9,652 |
-
-## Lakehouse Architecture
-
-### Bronze
-
-- Raw historical and incremental data ingestion.
-- Source file metadata capture.
-- CDC event persistence.
-
-### Silver
-
-- Schema standardization and data cleansing.
-- Transaction deduplication.
-- Data quality checks and quarantine handling.
-- CDC event validation.
-
-### Gold
-
-- Financial transaction fact table.
-- Cardholder, merchant, category and date dimensions.
-- Surrogate key relationships.
-- Slowly Changing Dimension Type 2.
-- Incremental fact maintenance.
-- Historical point-in-time dimension lookup.
-
-## Dimensional Model
+## Dimensional Data Model
 
 ```mermaid
 erDiagram
@@ -106,110 +128,75 @@ erDiagram
     DIM_DATE ||--o{ FACT_TRANSACTIONS : date_key
 ```
 
-Fact table grain: One row per financial transaction.
+**Fact table grain:** One row per financial transaction.
 
-## Incremental Processing
+The Gold layer implements a star schema with surrogate keys,
+business keys, dimensional relationships, historical attribute
+tracking, and incremental fact loading.
 
-- Composite ingestion watermark using ingestion timestamp
-  and transaction ID.
-- Incremental extraction from PostgreSQL.
-- Delta MERGE-based transaction processing.
-- Source-to-target reconciliation before watermark advancement.
-- Late-arriving transaction demonstration.
-
-## Change Data Capture
-
-PostgreSQL logical replication captures database changes
-through Debezium and publishes events to Kafka.
-
-Spark Structured Streaming processes Kafka events using:
-
-- Checkpoint-based recovery.
-- Deterministic event identifiers.
-- Watermark-based duplicate monitoring.
-- Parquet-based transfer to Databricks; Phase 18 adds immutable outbox batches.
-
-The CDC demonstration includes insert, update and delete
-events, with replay validation.
-
-## Slowly Changing Dimension Type 2
-
-Cardholder attribute changes are tracked through:
-
-- Business and surrogate keys.
-- Attribute hashing.
-- Effective start and end timestamps.
-- Current-record indicator.
-- Historical version preservation.
-- Time-aware fact-to-dimension relationships.
-
-## Data Quality and Reliability
-
-- Duplicate transaction ID validation.
-- Source-to-target row count reconciliation.
-- Financial amount reconciliation.
-- Fraud count validation.
-- Dimension-to-fact relationship checks.
-- CDC event validation.
-- Idempotent replay tests.
-
-## Orchestration
-
-The Airflow DAG contains four dependent tasks:
-
-1. Validate the Debezium connector.
-2. Execute Spark Structured Streaming.
-3. Upload CDC Parquet files to Databricks.
-4. Trigger the Databricks CDC processing job.
-
-The full DAG successfully completed a local end-to-end
-Airflow test in approximately 141 seconds.
-
-## Automated Testing and CI
-
-GitHub Actions executes Python syntax validation and initially ran eight
-Spark CDC unit tests covering event parsing, event identity,
-duplicates, inserts, updates, deletes, invalid metadata,
-and source metadata.
-
-The updated CI definition also includes four watermark tests and ten pure CDC validation tests.
-Tests run independently of Databricks credentials.
-
-## Performance Optimization
-
-Delta Lake table optimization was performed using OPTIMIZE.
-
-Table metadata and financial reconciliation metrics were
-compared before and after the optimization to validate
-data integrity.
-
-Spark execution plans were examined using EXPLAIN FORMATTED.
+The cardholder dimension implements SCD Type 2 to preserve
+historical attribute versions.
 
 ## Analytics Dashboard
 
-Tableau connects directly to Databricks SQL and consumes
-the Gold dimensional model.
+Tableau connects to Databricks SQL and consumes the Gold
+dimensional model for transaction and fraud analytics.
 
-The dashboard includes transaction KPIs, fraud KPIs,
-monthly transaction and fraud trends, transaction volume
-by category, and category-level fraud rates.
+![FinFlow Transaction and Fraud Dashboard](docs/images/FinFlow_Dashboard.png)
 
-![FinFlow Dashboard](docs/images/FinFlow_Dashboard.png)
+The dashboard provides transaction KPIs, fraud rates,
+monthly trends, and category-level transaction analysis.
 
-## Project Scope and Limitations
+## Validation and Reliability
 
-This platform is a production-oriented portfolio implementation
-validated in a local and Databricks development environment.
-Production-scale load testing, continuous availability, disaster
-recovery, and real-time SLA guarantees are outside the current scope.
-## Security
+The project has been validated through:
 
-- Credentials are maintained in local environment files.
-- Secrets and raw datasets are excluded from version control.
-- The dashboard uses synthetic financial data.
+- Historical and incremental transaction reconciliation.
+- Automated watermark and CDC processing tests.
+- Spark CDC event parsing tests.
+- Successful GitHub Actions execution.
+- Successful local end-to-end Airflow DAG execution.
+- Controlled PostgreSQL insert, update, and delete smoke tests.
+
+See [Validation Evidence](docs/VALIDATION.md) for recorded
+results, execution details, and validation scope.
+
+## Documentation
+
+| Document | Description |
+|---|---|
+| [Installation Guide](docs/FRESH_INSTALL.md) | Complete environment setup |
+| [Source-to-Target Mapping](docs/SOURCE_TO_TARGET.md) | Data mappings and transformation rules |
+| [Validation Evidence](docs/VALIDATION.md) | Test results and reconciliation |
+| [Development History](PROJECT_PROGRESS.md) | Implementation milestones |
+
+## Dataset and Security
+
+The platform uses the synthetic
+[Sparkov Credit Card Transactions dataset](https://www.kaggle.com/datasets/kartik2112/fraud-detection),
+supplemented with controlled incremental and CDC events.
+
+Raw datasets, credentials, local state, and environment secrets
+are excluded from version control. No real customer financial
+data is used.
+
+## Scope
+
+This is a production-oriented portfolio implementation using
+local Docker services and Databricks Free Edition.
+
+CDC processing uses bounded streaming runs and a single-writer
+processing model. The full DAG was validated locally using
+Airflow DAG testing.
+
+Production-scale load testing, high availability, continuous
+scheduled operation, and production SLA guarantees are outside
+the current scope.
+
+GitHub Actions provides automated testing and continuous
+integration, rather than production deployment.
 
 ## Author
 
-Varshitha Konidena
-
-Data Engineering Portfolio Project
+**Varshitha Konidena**  
+Data Engineer

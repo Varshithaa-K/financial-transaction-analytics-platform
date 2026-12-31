@@ -37,3 +37,5 @@ derby.log
 .ipynb_checkpoints/
 # Additional virtual environments
 .venv-*/
+
+.venv-quickstart/
