@@ -1,0 +1,42 @@
+services:
+
+  spark-stream:
+    image: apache/spark:4.0.1-python3
+
+    platform: linux/arm64
+
+    user: "0:0"
+
+    environment:
+      SPARK_LOCAL_IP: "127.0.0.1"
+      PYSPARK_PYTHON: "python3"
+
+    entrypoint:
+      - /opt/spark/bin/spark-submit
+
+    command:
+      - --master
+      - local[2]
+      - --driver-memory
+      - 1g
+      - --conf
+      - spark.jars.ivy=/tmp/ivy
+      - --packages
+      - org.apache.spark:spark-sql-kafka-0-10_2.13:4.0.1
+      - --repositories
+      - https://repo.maven.apache.org/maven2
+      - /app/stream_cdc.py
+
+    volumes:
+      - ./src/streaming:/app:ro
+      - ./data/cdc:/data/cdc
+      - spark_ivy:/tmp/ivy
+
+    networks:
+      - cdc_network
+
+    mem_limit: 2560m
+
+
+volumes:
+  spark_ivy:

@@ -1,0 +1,40 @@
+{
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "tasks.max": "1",
+
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "finflow_cdc",
+    "database.password": "${env:CDC_PGPASSWORD}",
+    "database.dbname": "finflow",
+    "database.sslmode": "disable",
+
+    "topic.prefix": "finflow",
+    "plugin.name": "pgoutput",
+
+    "slot.name": "finflow_cdc_slot",
+    "slot.drop.on.stop": "false",
+
+    "publication.name": "finflow_cdc_publication",
+    "publication.autocreate.mode": "disabled",
+
+    "schema.include.list": "sparkov_source",
+    "table.include.list": "sparkov_source.cardholders,sparkov_source.merchants,sparkov_source.transactions",
+
+    "snapshot.mode": "no_data",
+
+    "decimal.handling.mode": "string",
+    "provide.transaction.metadata": "true",
+    "tombstones.on.delete": "false",
+
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "false",
+
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "false",
+
+    "topic.creation.default.replication.factor": "1",
+    "topic.creation.default.partitions": "1",
+
+    "heartbeat.interval.ms": "10000"
+}
