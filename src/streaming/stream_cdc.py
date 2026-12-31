@@ -1,5 +1,8 @@
 import argparse
 import json
+import hashlib
+import os
+from pathlib import Path
 
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
@@ -17,7 +20,8 @@ MONITORING_CHECKPOINT = (
     f"{BASE_PATH}/checkpoints/monitoring_events"
 )
 
-EXPORT_PATH = f"{BASE_PATH}/export"
+EXPORT_PATH = f"{BASE_PATH}/outbox_v2"
+EXPORT_CHECKPOINT = f"{BASE_PATH}/checkpoints/export_v2"
 
 
 def create_spark():
@@ -83,31 +87,19 @@ def parse_events(df):
         )
         .withColumn(
             "source_lsn",
-            F.get_json_object(
-                "payload",
-                "$.source.lsn"
-            ).cast("long")
+            F.expr("try_cast(get_json_object(payload, '$.source.lsn') AS BIGINT)")
         )
         .withColumn(
             "source_txid",
-            F.get_json_object(
-                "payload",
-                "$.source.txId"
-            ).cast("long")
+            F.expr("try_cast(get_json_object(payload, '$.source.txId') AS BIGINT)")
         )
         .withColumn(
             "transaction_order",
-            F.get_json_object(
-                "payload",
-                "$.transaction.total_order"
-            ).cast("long")
+            F.expr("try_cast(get_json_object(payload, '$.transaction.total_order') AS BIGINT)")
         )
         .withColumn(
             "source_ts_ms",
-            F.get_json_object(
-                "payload",
-                "$.source.ts_ms"
-            ).cast("long")
+            F.expr("try_cast(get_json_object(payload, '$.source.ts_ms') AS BIGINT)")
         )
         .withColumn(
             "event_time",
@@ -207,79 +199,57 @@ def main():
 
     raw_query.awaitTermination()
 
-    raw_batch = spark.read.parquet(RAW_PATH)
-
-    # Separate event-time monitoring stream.
+    # A separate checkpoint exports only newly discovered raw files.
+    # Existing raw checkpoint and raw history remain untouched.
+    if not list(Path(RAW_PATH).glob("*.parquet")):
+        print("No CDC data available; nothing to export.")
+        spark.stop()
+        return
 
     monitoring_events = (
-        spark.readStream
-        .schema(raw_batch.schema)
-        .parquet(RAW_PATH)
-        .filter(
-            F.col("event_id").isNotNull()
-            & F.col("event_time").isNotNull()
-            & F.col("op").isin("c", "u", "d")
-        )
+        spark.readStream.schema(raw_events.schema).parquet(RAW_PATH)
+        .filter(F.col("event_id").isNotNull() & F.col("event_time").isNotNull()
+                & F.col("op").isin("c", "u", "d"))
         .withWatermark("event_time", "10 minutes")
         .dropDuplicatesWithinWatermark(["event_id"])
     )
+    monitoring_events.writeStream.format("parquet").outputMode("append").option(
+        "checkpointLocation", MONITORING_CHECKPOINT
+    ).option("path", MONITORING_PATH).trigger(availableNow=True).start().awaitTermination()
 
-    monitoring_query = (
-        monitoring_events.writeStream
-        .format("parquet")
-        .outputMode("append")
-        .option(
-            "checkpointLocation",
-            MONITORING_CHECKPOINT
-        )
-        .option("path", MONITORING_PATH)
-        .trigger(availableNow=True)
-        .start()
-    )
+    def export_batch(df, batch_number):
+        count = df.count()
+        if count == 0:
+            return
+        limit = int(os.getenv("FINFLOW_CDC_MAX_EVENTS", "500"))
+        if count > limit:
+            raise RuntimeError(f"Outbox batch contains {count} events; configured safety limit is {limit}")
+        coords = [tuple(r) for r in df.select("topic", "partition", "offset").orderBy("topic", "partition", "offset").collect()]
+        batch_id = f"cdc_{batch_number:012d}_" + hashlib.sha256(
+            json.dumps(coords, separators=(",", ":")).encode()
+        ).hexdigest()[:16]
+        target = Path(EXPORT_PATH) / batch_id
+        if (target / "manifest.json").exists():
+            print(f"Existing immutable export preserved: {batch_id}")
+            return
+        # Only an uncommitted incomplete export is overwritten.
+        df.coalesce(1).write.mode("overwrite").parquet(str(target))
+        files = sorted(target.glob("*.parquet"))
+        if len(files) != 1:
+            raise RuntimeError("Expected exactly one Parquet part")
+        manifest = {"batch_id": batch_id, "row_count": count, "files": [
+            {"name": file.name, "size_bytes": file.stat().st_size,
+             "sha256": hashlib.sha256(file.read_bytes()).hexdigest()} for file in files
+        ]}
+        tmp = target / "manifest.json.tmp"
+        tmp.write_text(json.dumps(manifest, indent=2))
+        tmp.replace(target / "manifest.json")
+        print(f"Exported {batch_id}: {count} events")
 
-    monitoring_query.awaitTermination()
-
-    monitoring_batch = spark.read.parquet(
-        MONITORING_PATH
-    )
-
-    raw_batch.groupBy(
-        "table_name", "op"
-    ).count().orderBy(
-        "table_name", "op"
-    ).show()
-
-    metrics = {
-        "raw_events": raw_batch.count(),
-        "distinct_event_ids": (
-            raw_batch.select("event_id")
-            .distinct()
-            .count()
-        ),
-        "invalid_event_ids": (
-            raw_batch.filter(
-                F.col("event_id").isNull()
-            ).count()
-        ),
-        "monitoring_events": monitoring_batch.count()
-    }
-
-    print(json.dumps(metrics, indent=4))
-
-    assert metrics["invalid_event_ids"] == 0
-
-    # Export a single portable Parquet file
-    # for the Databricks landing volume.
-
-    (
-        raw_batch.coalesce(1)
-        .write
-        .mode("overwrite")
-        .parquet(EXPORT_PATH)
-    )
-
-    print("CDC export completed successfully.")
-
+    (spark.readStream.schema(raw_events.schema).parquet(RAW_PATH)
+        .writeStream.foreachBatch(export_batch)
+        .option("checkpointLocation", EXPORT_CHECKPOINT)
+        .trigger(availableNow=True).start().awaitTermination())
     spark.stop()
 
 

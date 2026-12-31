@@ -1,6 +1,10 @@
 # Databricks notebook source
 # DBTITLE 1,Capture baseline table metrics
-CATALOG = "financial_lakehouse"
+import re
+dbutils.widgets.text("catalog", "financial_lakehouse")
+CATALOG = dbutils.widgets.get("catalog")
+if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", CATALOG):
+    raise ValueError("Invalid catalog name")
 
 FACT_TABLE = f"{CATALOG}.gold.fact_transactions"
 

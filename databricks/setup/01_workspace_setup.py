@@ -16,7 +16,11 @@ display(
 # COMMAND ----------
 
 # DBTITLE 1,Create the project catalog
-CATALOG = "financial_lakehouse"
+import re
+dbutils.widgets.text("catalog", "financial_lakehouse")
+CATALOG = dbutils.widgets.get("catalog")
+if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", CATALOG):
+    raise ValueError("Invalid catalog name")
 
 spark.sql(f"""
     CREATE CATALOG IF NOT EXISTS {CATALOG}

@@ -4,13 +4,20 @@ from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 from decimal import Decimal
 
-CATALOG = "financial_lakehouse"
+import re
+dbutils.widgets.text("catalog", "financial_lakehouse")
+CATALOG = dbutils.widgets.get("catalog")
+if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", CATALOG):
+    raise ValueError("Invalid catalog name")
 
 SILVER = f"{CATALOG}.silver"
 
 GOLD = f"{CATALOG}.gold"
 
-SNAPSHOT_ID = "20261230T075600Z_0f3122b0"
+dbutils.widgets.text("snapshot_id", "")
+SNAPSHOT_ID = dbutils.widgets.get("snapshot_id")
+if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z_[0-9a-f]{8}", SNAPSHOT_ID):
+    raise ValueError("Supply the snapshot_id from the extraction manifest")
 
 
 cardholders = (
@@ -509,15 +516,21 @@ display(fact_metrics)
 result = fact_metrics.first()
 
 
-assert result["total_rows"] == 1852394
+import json
+source_manifest = json.loads(dbutils.fs.head(
+    f"/Volumes/{CATALOG}/landing/historical_files/{SNAPSHOT_ID}/manifest.json", 100000
+))
+source_metrics = source_manifest["source_metrics"]
+expected_tx = source_metrics["transactions"]
+assert result["total_rows"] == expected_tx["row_count"]
 
-assert result["unique_transactions"] == 1852394
+assert result["unique_transactions"] == expected_tx["unique_transaction_ids"]
 
 assert result["total_amount"] == Decimal(
-    "129785332.01"
+    expected_tx["total_amount"]
 )
 
-assert result["fraud_count"] == 9651
+assert result["fraud_count"] == expected_tx["fraud_count"]
 
 assert result["missing_dimension_keys"] == 0
 
@@ -537,15 +550,15 @@ save_initial_gold_table(
 # DBTITLE 1,Validate dimension keys and fact grain
 gold_tables = {
 
-    "dim_cardholder": ("cardholder_sk", 999),
+    "dim_cardholder": ("cardholder_sk", source_metrics["cardholders"]["row_count"]),
 
-    "dim_merchant": ("merchant_sk", 693),
+    "dim_merchant": ("merchant_sk", source_metrics["merchants"]["row_count"]),
 
-    "dim_category": ("category_sk", 14),
+    "dim_category": ("category_sk", categories.count()),
 
-    "dim_date": ("date_key", 731),
+    "dim_date": ("date_key", (end_date - start_date).days + 1),
 
-    "fact_transactions": ("transaction_id", 1852394)
+    "fact_transactions": ("transaction_id", expected_tx["row_count"])
 }
 
 

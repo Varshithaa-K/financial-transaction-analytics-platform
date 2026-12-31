@@ -4,7 +4,6 @@ services:
 
   kafka:
     image: apache/kafka:4.1.0
-    platform: linux/arm64
     hostname: kafka
 
     restart: unless-stopped
@@ -71,7 +70,6 @@ services:
 
   connect:
     image: quay.io/debezium/connect:3.3
-    platform: linux/arm64
     hostname: connect
 
     restart: unless-stopped

@@ -35,3 +35,5 @@ derby.log
 
 # Notebooks
 .ipynb_checkpoints/
+# Additional virtual environments
+.venv-*/
