@@ -1,0 +1,49 @@
+name: Finflow Data Engineering CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Validate Data Pipeline
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyspark==4.0.1
+
+      - name: Validate Python syntax
+        run: |
+          python -m compileall -q src airflow/dags tests
+
+      - name: Run CDC unit tests
+        env:
+          SPARK_LOCAL_IP: 127.0.0.1
+        run: |
+          python tests/unit/test_stream_cdc.py
